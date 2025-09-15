@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Simulador de Billar – 3 bolas (1,2,3) y blanca</title>
+  <style>
+    :root{
+      --felt:#1f6b3a;       /* paño */
+      --rail:#0f3a20;       /* banda */
+      --chalk:#2b2b2b;      /* borde mesa */
+      --ui:#0e1116;
+      --ui2:#e8f2ea;
+      --accent:#ffb703;
+    }
+    *{box-sizing:border-box}
+    html,body{height:100%;margin:0;background:#0b1721;color:#e8f2ea;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,sans-serif}
+    .wrap{display:flex;flex-direction:column;align-items:center;gap:10px; padding:14px}
+    h1{font-size:clamp(18px,2.8vw,24px);margin:6px 0 2px 0;font-weight:700}
+    .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center}
+    button{background:#172635;color:#e8f2ea;border:1px solid #2a3a4d;border-radius:10px;padding:10px 14px;font-weight:700;cursor:pointer}
+    button:hover{filter:brightness(1.1)}
+    .pill{font-size:12px;opacity:.9}
+    .panel{max-width:900px; width:100%; display:grid; gap:8px}
+
+    /* Contenedor del canvas con marco de mesa */
+    .table-wrap{position:relative; margin:auto; background:var(--chalk); padding:10px; border-radius:14px; box-shadow:0 10px 30px rgba(0,0,0,.45)}
+    canvas{display:block; background:var(--felt); border-radius:8px}
+
+    /* Overlay de instrucciones */
+    .help{position:absolute; left:10px; top:10px; background:rgba(0,0,0,.35); color:#fff; padding:8px 10px; border-radius:8px; font-size:12px; max-width:min(70vw,380px);}
+    .badge{display:inline-block; border:1px solid #ffffff44; padding:2px 6px; border-radius:999px; font-size:11px; margin-right:6px}
+
+    /* Indicadores */
+    .hud{position:absolute; right:10px; top:10px; display:flex; gap:6px; align-items:center}
+    .light{width:10px;height:10px;border-radius:999px;background:#c92;box-shadow:0 0 10px #c92}
+    .light.on{background:#3ec46d; box-shadow:0 0 10px #3ec46d}
+    .powerbar{position:absolute; left:50%; bottom:10px; transform:translateX(-50%); width:min(420px,80%); height:10px; background:#0a0a0a88; border-radius:999px; overflow:hidden}
+    .powerbar>div{height:100%; width:0%; background:linear-gradient(90deg,#4caf50,#ffd54f,#ff5722);}
+
+    .footer{opacity:.85; font-size:12px}
+    a {color:#b7e1ff}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Simulador de Billar – 3 bolas (1, 2, 3) y blanca</h1>
+    <div class="panel">
+      <div class="toolbar">
+        <button id="btnReset">Reiniciar</button>
+        <button id="btnRerack" title="Coloca las bolas en formación de salida">Rerack</button>
+        <button id="btnPause">Pausa</button>
+        <button id="btnSlow">Cámara lenta</button>
+        <span class="pill" id="status">Listo</span>
+      </div>
+      <div class="table-wrap">
+        <canvas id="table" width="960" height="500" aria-label="Mesa de billar"></canvas>
+        <div class="help">
+          <div class="badge">Controles</div>
+          <div>PC: <strong>Click y arrastre</strong> desde la blanca para apuntar. <strong>Soltá</strong> para golpear. <em>Cuanto más alejás el mouse</em>, mayor potencia.</div>
+          <div>Touch: <strong>Tocá y arrastrá</strong> desde la blanca, y soltá para disparar.</div>
+          <div style="margin-top:6px"><span class="badge">Tip</span> Esperá a que todas las bolas se detengan para volver a tirar.</div>
+        </div>
+        <div class="hud"><div class="light on" id="readyLed" title="Listo para tirar"></div></div>
+        <div class="powerbar" aria-hidden="true"><div id="powerFill"></div></div>
+      </div>
+      <div class="footer">Hecho con &hearts; para Naty · Listo para publicar en GitHub como <code>index.html</code></div>
+    </div>
+  </div>
+
+  <script>
+  // ======= Utilidades =======
+  const TAU = Math.PI*2;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // ======= Configuración de la mesa y físicas =======
+  const cfg = {
+    w: 960,
+    h: 500,
+    rail: 16,                  // grosor de banda (visual)
+    r: 14,                    // radio de bola
+    mu: 0.992,                // fricción (0.99–0.996 va bien)
+    minSpeed: 0.03,           // umbral de parada
+    restitution: 0.98,        // rebote con banda
+    aimMaxPower: 22,          // velocidad inicial máxima
+  };
+
+  const canvas = document.getElementById('table');
+  const ctx = canvas.getContext('2d');
+  const powerFill = document.getElementById('powerFill');
+  const readyLed = document.getElementById('readyLed');
+  const statusEl = document.getElementById('status');
+
+  // ======= Estado =======
+  let balls = [];
+  let paused = false;
+  let slowmo = false;
+  let aiming = false;
+  let canShoot = true; // sólo cuando todas las bolas están quietas
+  let aim = {x:0,y:0, power:0, ang:0};
+
+  // Colores (1,2,3) estilo pool, y blanca
+  const BALL_PALETTE = {
+    1: '#F1C40F', // amarilla
+    2: '#2980B9', // azul
+    3: '#E74C3C', // roja
+    cue: '#f6f6f6' // blanca
+  };
+
+  class Ball {
+    constructor(x,y, id){
+      this.x=x; this.y=y; this.vx=0; this.vy=0; this.id=id; // id: 1,2,3,'cue'
+    }
+    get color(){
+      return this.id==='cue'?BALL_PALETTE.cue:BALL_PALETTE[this.id];
+    }
+    get isMoving(){
+      return Math.hypot(this.vx, this.vy) > cfg.minSpeed;
+    }
+  }
+
+  function setupRack(){
+    balls = [];
+    // Zona de juego (dentro de la banda visual):
+    const margin = cfg.rail + cfg.r + 2;
+    const left = margin, right = cfg.w - margin, top = margin, bottom = cfg.h - margin;
+
+    // Ubicación inicial (sin troneras, mesa "continental")
+    const midY = (top+bottom)/2;
+    const breakX = cfg.w*0.7; // triángulo a la derecha
+
+    // Triángulo 1-2-3
+    const r = cfg.r*2 + 2; // separación
+    const b1 = new Ball(breakX, midY, 1);
+    const b2 = new Ball(breakX + r*Math.cos(Math.PI/6), midY - r*Math.sin(Math.PI/6), 2);
+    const b3 = new Ball(breakX + r*Math.cos(Math.PI/6), midY + r*Math.sin(Math.PI/6), 3);
+
+    // Blanca a la izquierda
+    const cue = new Ball(cfg.w*0.2, midY, 'cue');
+
+    balls.push(b1,b2,b3,cue);
+  }
+
+  function resetAll(){
+    setupRack();
+    canShoot = true; aiming = false; aim.power = 0; powerFill.style.width='0%';
+    statusEl.textContent = 'Listo'; readyLed.classList.add('on');
+  }
+
+  // ======= Dibujo =======
+  function drawTable(){
+    // Fondo de paño ya está por canvas; dibujamos banda y marcas
+    // Bordes (banda) visual
+    ctx.save();
+    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--rail');
+    ctx.lineWidth = cfg.rail*2;
+    ctx.strokeRect(cfg.rail, cfg.rail, cfg.w-2*cfg.rail, cfg.h-2*cfg.rail);
+
+    // Marcas de centrado
+    ctx.fillStyle = '#ffffff55';
+    for(let i=1;i<=7;i++){
+      const x = (cfg.w/8)*i;
+      ctx.fillRect(x-1, cfg.h/2-6, 2, 12);
+    }
+    ctx.restore();
+  }
+
+  function drawBall(b){
+    // sombra
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,.25)';
+    ctx.beginPath(); ctx.ellipse(b.x+2,b.y+4,cfg.r*0.9,cfg.r*0.55,0,0,TAU); ctx.fill();
+    ctx.restore();
+
+    // esfera
+    ctx.beginPath();
+    ctx.fillStyle = b.color; 
+    ctx.arc(b.x,b.y,cfg.r,0,TAU); ctx.fill();
+
+    // brillo
+    const grad = ctx.createRadialGradient(b.x-6,b.y-6,2,b.x,b.y,cfg.r);
+    grad.addColorStop(0,'#fff8'); grad.addColorStop(1,'#0000');
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(b.x,b.y,cfg.r,0,TAU); ctx.fill();
+
+    // número
+    if(b.id!=='cue'){
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(b.x,b.y, cfg.r*0.55, 0, TAU); ctx.fill();
+      ctx.fillStyle = '#111';
+      ctx.font = `bold ${cfg.r*0.95}px system-ui`;
+      ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText(String(b.id), b.x, b.y+0.5);
+    }
+  }
+
+  function drawCueStick(){
+    const cue = balls.find(b=>b.id==='cue');
+    if(!cue) return;
+    // Si estamos apuntando
+    if(aiming){
+      // línea guía
+      ctx.save();
+      ctx.setLineDash([6,6]);
+      ctx.strokeStyle = '#ffffffaa';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      const lx = cue.x + Math.cos(aim.ang)*cfg.r*2.2;
+      const ly = cue.y + Math.sin(aim.ang)*cfg.r*2.2;
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(lx + Math.cos(aim.ang)*120, ly + Math.sin(aim.ang)*120);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // taco (se dibuja "detrás" de la blanca, opuesto a la dirección del disparo)
+      const back = cfg.r + 18 + aim.power*2; // distancia del taco a la blanca
+      const tx = cue.x - Math.cos(aim.ang)*back;
+      const ty = cue.y - Math.sin(aim.ang)*back;
+      const tipx = cue.x - Math.cos(aim.ang)*(cfg.r+2);
+      const tipy = cue.y - Math.sin(aim.ang)*(cfg.r+2);
+
+      ctx.strokeStyle = '#caa472';
+      ctx.lineWidth = 6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(tx,ty);
+      ctx.lineTo(tipx,tipy);
+      ctx.stroke();
+
+      // suela azul
+      ctx.strokeStyle = '#2a77ff';
+      ctx.lineWidth = 8; ctx.beginPath(); ctx.moveTo(tipx,tipy); ctx.lineTo(tipx- Math.cos(aim.ang)*8, tipy- Math.sin(aim.ang)*8); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // ======= Físicas =======
+  function stepPhysics(dt){
+    // Movimiento + fricción
+    for(const b of balls){
+      b.x += b.vx*dt; b.y += b.vy*dt;
+      b.vx *= Math.pow(cfg.mu, dt*60);
+      b.vy *= Math.pow(cfg.mu, dt*60);
+      if(Math.hypot(b.vx,b.vy) < cfg.minSpeed){ b.vx = 0; b.vy = 0; }
+    }
+
+    // Colisión con bandas (rectángulo interior)
+    const minX = cfg.rail + cfg.r + 2;
+    const maxX = cfg.w - (cfg.rail + cfg.r + 2);
+    const minY = cfg.rail + cfg.r + 2;
+    const maxY = cfg.h - (cfg.rail + cfg.r + 2);
+
+    for(const b of balls){
+      if(b.x < minX){ b.x = minX; b.vx = -b.vx*cfg.restitution; }
+      if(b.x > maxX){ b.x = maxX; b.vx = -b.vx*cfg.restitution; }
+      if(b.y < minY){ b.y = minY; b.vy = -b.vy*cfg.restitution; }
+      if(b.y > maxY){ b.y = maxY; b.vy = -b.vy*cfg.restitution; }
+    }
+
+    // Colisiones bola-bola (mismo radio, masa)
+    for(let i=0;i<balls.length;i++){
+      for(let j=i+1;j<balls.length;j++){
+        const a=balls[i], b=balls[j];
+        const dx=b.x-a.x, dy=b.y-a.y;
+        const dist = Math.hypot(dx,dy);
+        const minDist = cfg.r*2;
+        if(dist>0 && dist<minDist){
+          // Separación mínima
+          const overlap = (minDist - dist) / 2;
+          const nx = dx/dist, ny = dy/dist;
+          a.x -= nx*overlap; a.y -= ny*overlap;
+          b.x += nx*overlap; b.y += ny*overlap;
+
+          // Choque elástico 2D para masas iguales
+          const kx = (a.vx - b.vx), ky = (a.vy - b.vy);
+          const p = 2*(kx*nx + ky*ny) / 2; // m=m
+          a.vx = a.vx - p*nx;
+          a.vy = a.vy - p*ny;
+          b.vx = b.vx + p*nx;
+          b.vy = b.vy + p*ny;
+
+          // Amortiguación ligera para evitar energías numéricas
+          a.vx*=0.99; a.vy*=0.99; b.vx*=0.99; b.vy*=0.99;
+        }
+      }
+    }
+  }
+
+  function allStopped(){
+    return balls.every(b=>!b.isMoving);
+  }
+
+  // ======= Entrada (mouse/touch) =======
+  const pointer = {x:0,y:0, down:false};
+
+  function toLocal(evt){
+    const rect = canvas.getBoundingClientRect();
+    const x = (evt.clientX - rect.left) * (canvas.width / rect.width);
+    const y = (evt.clientY - rect.top) * (canvas.height / rect.height);
+    return {x,y};
+  }
+
+  function startAim(p){
+    if(!canShoot) return;
+    const cue = balls.find(b=>b.id==='cue');
+    const d = Math.hypot(p.x-cue.x, p.y-cue.y);
+    if(d <= cfg.r*1.4){
+      aiming = true; pointer.down = true;
+      aim.ang = Math.atan2(p.y-cue.y, p.x-cue.x);
+      aim.power = 0;
+      powerFill.style.width = '0%';
+      statusEl.textContent = 'Apuntando...';
+    }
+  }
+
+  function moveAim(p){
+    if(!aiming) return;
+    const cue = balls.find(b=>b.id==='cue');
+    aim.ang = Math.atan2(p.y-cue.y, p.x-cue.x);
+    // potencia = distancia "hacia atrás" (opuesta a la dirección de disparo)
+    const backx = cue.x - Math.cos(aim.ang); // dirección inversa
+    const backy = cue.y - Math.sin(aim.ang);
+    const d = Math.hypot(p.x-backx, p.y-backy);
+    // normalizamos a [0,1] y luego a potencia máx
+    const pct = clamp(d/120, 0, 1);
+    aim.power = pct * cfg.aimMaxPower;
+    powerFill.style.width = (pct*100).toFixed(1)+'%';
+  }
+
+  function shoot(){
+    if(!aiming) return;
+    const cue = balls.find(b=>b.id==='cue');
+    cue.vx += Math.cos(aim.ang) * aim.power;
+    cue.vy += Math.sin(aim.ang) * aim.power;
+    aiming = false; pointer.down = false; aim.power=0; powerFill.style.width='0%';
+    canShoot = false; readyLed.classList.remove('on'); statusEl.textContent = 'Bolas en movimiento...';
+  }
+
+  // Eventos mouse
+  canvas.addEventListener('mousedown', e=> startAim(toLocal(e)) );
+  canvas.addEventListener('mousemove', e=> moveAim(toLocal(e)) );
+  window.addEventListener('mouseup', ()=> shoot());
+
+  // Eventos touch
+  canvas.addEventListener('touchstart', e=>{ const t=e.changedTouches[0]; startAim(toLocal(t)); e.preventDefault(); }, {passive:false});
+  canvas.addEventListener('touchmove', e=>{ const t=e.changedTouches[0]; moveAim(toLocal(t)); e.preventDefault(); }, {passive:false});
+  canvas.addEventListener('touchend', e=>{ shoot(); e.preventDefault(); }, {passive:false});
+
+  // ======= Bucle principal =======
+  let last=performance.now();
+  function loop(now){
+    const rawDt = (now-last)/1000; last=now;
+    const dt = paused?0 : (slowmo? rawDt*0.35 : rawDt);
+
+    stepPhysics(dt);
+
+    // Estado de tiro listo
+    if(!canShoot && allStopped()){
+      canShoot = true; readyLed.classList.add('on'); statusEl.textContent = 'Listo';
+    }
+
+    // Dibujo
+    ctx.clearRect(0,0,canvas.width, canvas.height);
+    drawTable();
+    for(const b of balls) drawBall(b);
+    if(canShoot) drawCueStick();
+
+    requestAnimationFrame(loop);
+  }
+
+  // ======= Controles UI =======
+  document.getElementById('btnReset').addEventListener('click', resetAll);
+  document.getElementById('btnRerack').addEventListener('click', ()=>{ setupRack(); });
+  document.getElementById('btnPause').addEventListener('click', (e)=>{
+    paused = !paused; e.currentTarget.textContent = paused? 'Reanudar' : 'Pausa';
+  });
+  document.getElementById('btnSlow').addEventListener('click', (e)=>{
+    slowmo = !slowmo; e.currentTarget.textContent = slowmo? 'Normal' : 'Cámara lenta';
+  });
+
+  // ======= Init =======
+  resetAll();
+  requestAnimationFrame(loop);
+
+  // Adaptación responsiva (escala CSS manteniendo resolución lógica)
+  function fitCanvas(){
+    const wrap = document.querySelector('.table-wrap');
+    const maxW = Math.min(960, window.innerWidth-32);
+    const scale = maxW / cfg.w;
+    canvas.style.width = (cfg.w*scale)+"px";
+    canvas.style.height = (cfg.h*scale)+"px";
+  }
+  window.addEventListener('resize', fitCanvas);
+  fitCanvas();
+  </script>
+</body>
+</html>
